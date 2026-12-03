@@ -11,9 +11,16 @@ Permissões (o agy nega em silêncio qualquer comando não liberado):
   - --permitir REGEX acrescenta uma regra command(regex:REGEX) só para esta
     chamada (a regex precisa casar com a linha de comando inteira).
 
+Economia de contexto: a resposta impressa é cortada em --max-resposta
+caracteres; o texto completo fica em ~/.claude/antigravity/respostas/.
+Cada chamada é registrada em ~/.claude/antigravity/uso.jsonl; --uso
+mostra o resumo do registro.
+
 Uso:
     python agy_executar.py "tarefa" [--pasta DIR] [--permitir REGEX ...]
                            [--timeout 15m] [--modelo SLUG] [--continuar]
+                           [--max-resposta 3000]
+    python agy_executar.py --uso [--dias 7]
 
 Código de saída: 0 só quando o agy termina com status SUCCESS e nenhuma
 ação foi negada por falta de permissão; 1 nos demais casos.
@@ -26,10 +33,14 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from datetime import datetime, timedelta
 from pathlib import Path
 
 AQUI = Path(__file__).resolve().parent
 SETTINGS_PADRAO = AQUI / "agy-settings-padrao.json"
+DADOS = Path.home() / ".claude" / "antigravity"
+REGISTRO = DADOS / "uso.jsonl"
+RESPOSTAS = DADOS / "respostas"
 
 
 def _localizar_agy():
@@ -50,9 +61,46 @@ def _carregar_settings(pasta, regras_extras):
     return settings, origem
 
 
+def _registrar(entrada):
+    DADOS.mkdir(parents=True, exist_ok=True)
+    with REGISTRO.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps(entrada, ensure_ascii=False) + "\n")
+
+
+def _resumo_uso(dias):
+    limite = datetime.now() - timedelta(days=dias)
+    chamadas = []
+    if REGISTRO.is_file():
+        for linha in REGISTRO.read_text(encoding="utf-8").splitlines():
+            try:
+                item = json.loads(linha)
+            except json.JSONDecodeError:
+                continue
+            if datetime.fromisoformat(item["quando"]) >= limite:
+                chamadas.append(item)
+    por_projeto = {}
+    for c in chamadas:
+        p = por_projeto.setdefault(Path(c["pasta"]).name, {"chamadas": 0, "tokens_gemini": 0})
+        p["chamadas"] += 1
+        p["tokens_gemini"] += c.get("tokens") or 0
+    print(json.dumps({
+        "periodo_dias": dias,
+        "chamadas": len(chamadas),
+        "sucesso": sum(1 for c in chamadas if c.get("ok")),
+        "tokens_gemini": sum(c.get("tokens") or 0 for c in chamadas),
+        "minutos": round(sum(c.get("duracao_s") or 0 for c in chamadas) / 60, 1),
+        "por_projeto": por_projeto,
+    }, ensure_ascii=False, indent=2))
+    return 0
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("tarefa", help="instrução enviada ao agente do Antigravity")
+    parser.add_argument("tarefa", nargs="?", help="instrução enviada ao agente do Antigravity")
+    parser.add_argument("--uso", action="store_true", help="mostra o resumo de uso registrado e sai")
+    parser.add_argument("--dias", type=int, default=7, help="período do resumo de --uso (padrão: 7)")
+    parser.add_argument("--max-resposta", type=int, default=3000,
+                        help="corta a resposta impressa neste número de caracteres (padrão: 3000)")
     parser.add_argument("--pasta", default=os.getcwd(), help="raiz do projeto (padrão: pasta atual)")
     parser.add_argument("--permitir", action="append", default=[], metavar="REGEX",
                         help="libera comandos que casem com REGEX só nesta chamada (repetível)")
@@ -60,6 +108,11 @@ def main():
     parser.add_argument("--modelo", help="slug do modelo (veja: agy models)")
     parser.add_argument("--continuar", action="store_true", help="continua a conversa mais recente")
     args = parser.parse_args()
+
+    if args.uso:
+        return _resumo_uso(args.dias)
+    if not args.tarefa:
+        parser.error("informe a tarefa (ou use --uso)")
 
     agy = _localizar_agy()
     if not agy:
@@ -98,18 +151,42 @@ def main():
                    if re.search(r"auto-denied|permission check failed", linha, re.IGNORECASE)]
 
     ok = proc.returncode == 0 and resultado.get("status") == "SUCCESS" and not negados
+    tokens = (resultado.get("usage") or {}).get("total_tokens")
+
+    # A resposta completa vai para arquivo; só um trecho volta para o contexto do Claude.
+    resposta = resultado.get("response") or ""
+    arquivo_resposta = None
+    if len(resposta) > args.max_resposta:
+        RESPOSTAS.mkdir(parents=True, exist_ok=True)
+        nome = resultado.get("conversation_id") or datetime.now().strftime("%Y%m%d-%H%M%S")
+        arquivo_resposta = RESPOSTAS / f"{nome}.md"
+        arquivo_resposta.write_text(resposta, encoding="utf-8")
+        resposta = resposta[:args.max_resposta] + f"\n[... cortado; {len(resultado['response'])} caracteres no total]"
+
+    _registrar({
+        "quando": datetime.now().isoformat(timespec="seconds"),
+        "pasta": str(pasta),
+        "ok": ok,
+        "status": resultado.get("status"),
+        "tokens": tokens,
+        "duracao_s": resultado.get("duration_seconds"),
+        "negados": len(negados),
+        "tarefa": args.tarefa[:200],
+    })
+
     resumo = {
         "ok": ok,
         "status": resultado.get("status"),
         "codigo_saida": proc.returncode,
-        "resposta": resultado.get("response"),
+        "resposta": resposta,
+        "resposta_completa": str(arquivo_resposta) if arquivo_resposta else None,
         "erro": resultado.get("error"),
         "permissoes_negadas": negados,
         "pasta": str(pasta),
         "permissoes_usadas": str(origem) + (f" + {len(args.permitir)} regra(s) --permitir" if args.permitir else ""),
         "conversation_id": resultado.get("conversation_id"),
         "duracao_s": resultado.get("duration_seconds"),
-        "tokens": (resultado.get("usage") or {}).get("total_tokens"),
+        "tokens": tokens,
     }
     if not ok and proc.stderr.strip():
         resumo["stderr"] = proc.stderr.strip()[-2000:]
