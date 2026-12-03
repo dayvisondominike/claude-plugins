@@ -109,6 +109,9 @@ def main():
     parser.add_argument("--continuar", action="store_true", help="continua a conversa mais recente")
     args = parser.parse_args()
 
+    # No Windows a saída redirecionada usa cp1252 e quebra em caracteres como "→".
+    sys.stdout.reconfigure(encoding="utf-8")
+
     if args.uso:
         return _resumo_uso(args.dias)
     if not args.tarefa:
